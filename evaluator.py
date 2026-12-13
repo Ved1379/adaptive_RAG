@@ -1,8 +1,8 @@
 import os
 import json
-import time
 from dotenv import load_dotenv
 from google import genai
+from performance import measure_gemini_call, record_retry
 
 load_dotenv()
 
@@ -78,10 +78,11 @@ Each value must be either PASS or FAIL.
 
         try:
 
-            response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=prompt
-            )
+            with measure_gemini_call("evaluation", attempt=attempt):
+                response = client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=prompt
+                )
 
             result = response.text.strip()
 
@@ -107,7 +108,7 @@ Each value must be either PASS or FAIL.
 
                 print("Retrying evaluator...")
 
-                time.sleep(3)
+                record_retry("evaluation", 3)
 
             else:
 

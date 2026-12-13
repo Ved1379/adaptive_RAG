@@ -1,6 +1,7 @@
 import os
 from dotenv import load_dotenv
 from google import genai
+from performance import measure_gemini_call, measure_stage
 
 load_dotenv()
 
@@ -10,8 +11,8 @@ client = genai.Client(
 
 
 def classify_question(question):
-
-    prompt = f"""
+    with measure_stage("question_classification"):
+        prompt = f"""
 You are a question classifier for a college chatbot.
 
 Classify the user's question into exactly one category:
@@ -35,12 +36,13 @@ or
 COLLEGE
 """
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt
-    )
+        with measure_gemini_call("classification", attempt=1):
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt
+            )
 
-    return response.text.strip().upper()
+        return response.text.strip().upper()
 
 if __name__ == "__main__":
 

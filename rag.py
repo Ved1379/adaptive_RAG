@@ -13,6 +13,16 @@ from evaluator import evaluate_answer
 from router import classify_question
 from database import SessionLocal
 from models import Document, QueryEvaluation
+from performance import (
+    measure_gemini_call,
+    measure_stage,
+    record_elapsed,
+    record_retry,
+    record_retry_event,
+    set_call_cycle,
+    set_context_metrics,
+    set_trace_value,
+)
 
 load_dotenv()
 
@@ -44,6 +54,7 @@ def retrieve_chunks(question: str):
     2. Exact keyword / identifier lookup for regulatory codes (e.g. O.6253, 0.6253, R.8436)
     Filtered strictly to active, approved documents.
     """
+    approved_lookup_started = time.perf_counter()
     db = SessionLocal()
     approved_documents = {}
     try:
@@ -56,16 +67,19 @@ def retrieve_chunks(question: str):
         return [], []
     finally:
         db.close()
+        record_elapsed("approved_document_lookup", approved_lookup_started)
 
     # An empty approved set must never turn off filtering.
     if not approved_documents:
         return [], []
 
-    total_chunks = collection.count()
+    with measure_stage("chroma_count"):
+        total_chunks = collection.count()
     if total_chunks == 0:
         return [], []
 
-    question_embedding = model.encode(question).tolist()
+    with measure_stage("embedding_generation"):
+        question_embedding = model.encode(question).tolist()
     question_lower = question.lower()
     broad_terms = [
         "all", "every", "list", "references", "reference", "papers", "paper",
@@ -79,23 +93,25 @@ def retrieve_chunks(question: str):
     approved_ids = list(approved_documents)
     try:
         # Filter before top-k so unapproved vectors cannot consume result slots.
-        raw_results = collection.query(
-            query_embeddings=[question_embedding],
-            n_results=retrieval_k,
-            where={"document_id": {"$in": approved_ids}},
-            include=["documents", "metadatas", "distances"]
-        )
+        with measure_stage("chroma_vector_query"):
+            raw_results = collection.query(
+                query_embeddings=[question_embedding],
+                n_results=retrieval_k,
+                where={"document_id": {"$in": approved_ids}},
+                include=["documents", "metadatas", "distances"]
+            )
     except Exception as filtered_query_error:
         # Compatibility fallback for Chroma versions that do not support this
         # metadata filter. Fetch candidates broadly, validate IDs below, then
         # select the top-k approved vector results.
         print(f"[ChromaDB] Approved-ID filter unavailable; safely over-fetching: {filtered_query_error}")
         try:
-            raw_results = collection.query(
-                query_embeddings=[question_embedding],
-                n_results=total_chunks,
-                include=["documents", "metadatas", "distances"]
-            )
+            with measure_stage("chroma_vector_query_fallback"):
+                raw_results = collection.query(
+                    query_embeddings=[question_embedding],
+                    n_results=total_chunks,
+                    include=["documents", "metadatas", "distances"]
+                )
         except Exception as query_error:
             print(f"[ChromaDB] Vector retrieval failed: {query_error}")
             raw_results = None
@@ -135,13 +151,15 @@ def retrieve_chunks(question: str):
     # Embedding models cannot match codes like "O.6253" / "0.6253" semantically,
     # so we supplement with direct text-contains lookups.
     identifiers = re.findall(r'(?:O\.|0\.|R\.)?\b(\d{4,5})\b', question)
+    identifier_lookup_started = time.perf_counter()
     for ident in identifiers:
         try:
-            keyword_results = collection.get(
-                where={"document_id": {"$in": approved_ids}},
-                where_document={"$contains": ident},
-                include=["documents", "metadatas"]
-            )
+            with measure_stage("numeric_identifier_query"):
+                keyword_results = collection.get(
+                    where={"document_id": {"$in": approved_ids}},
+                    where_document={"$contains": ident},
+                    include=["documents", "metadatas"]
+                )
             if keyword_results and keyword_results.get("documents"):
                 for text, meta in zip(keyword_results["documents"], keyword_results["metadatas"]):
                     if not meta:
@@ -166,10 +184,11 @@ def retrieve_chunks(question: str):
             # If combined metadata/text filtering is unsupported, perform the
             # text lookup alone and apply the same strict ID checks locally.
             try:
-                keyword_results = collection.get(
-                    where_document={"$contains": ident},
-                    include=["documents", "metadatas"]
-                )
+                with measure_stage("numeric_identifier_query_fallback"):
+                    keyword_results = collection.get(
+                        where_document={"$contains": ident},
+                        include=["documents", "metadatas"]
+                    )
                 for text, meta in zip(keyword_results.get("documents") or [], keyword_results.get("metadatas") or []):
                     if not meta:
                         continue
@@ -189,6 +208,7 @@ def retrieve_chunks(question: str):
             except Exception as fallback_err:
                 print(f"[Keyword Retrieval] Error for '{ident}': {kw_err}; fallback failed: {fallback_err}")
 
+    record_elapsed("numeric_identifier_lookup", identifier_lookup_started)
     return retrieved_chunks, retrieved_sources
 
 
@@ -196,15 +216,16 @@ def generate_with_retry(prompt: str, max_retries: int = 3) -> str:
     """Generate content with retry and backoff to handle transient 503 spikes."""
     for attempt in range(1, max_retries + 1):
         try:
-            response = gemini_client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt
-            )
+            with measure_gemini_call("generation", attempt=attempt):
+                response = gemini_client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=prompt
+                )
             return response.text.strip()
         except Exception as e:
             print(f"[Gemini Generation Attempt {attempt}/{max_retries} Error] {e}")
             if attempt < max_retries:
-                time.sleep(2 * attempt)
+                record_retry("generation", 2 * attempt)
     return ""
 
 
@@ -228,25 +249,31 @@ def ask_question(question: str, user_id: str = None, user_email: str = None):
         print(f"[Router Error] {e}")
         category = "COLLEGE"  # Default to document RAG if classification service fails
 
-    print(f"\n[Adaptive RAG] Question: {question}")
+    # Keep diagnostics private: never print the submitted question.
     print(f"[Adaptive RAG] Category: {category}")
+    set_trace_value("question_category", category if category in {"GENERAL", "COLLEGE"} else "UNKNOWN")
 
     # General Question Handler
     if category == "GENERAL":
+        set_call_cycle("generation", 1)
         prompt = f"""Answer the following question clearly, concisely, and accurately.
 
 Question:
 {question}
 """
         try:
-            response = gemini_client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt
-            )
+            with measure_gemini_call("generation", attempt=1):
+                response = gemini_client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=prompt
+                )
             answer = response.text.strip()
         except Exception as e:
             print(f"[Gemini Error] {e}")
             answer = "I apologize, but I encountered an error while processing your general query."
+            set_trace_value("outcome", "failure")
+        else:
+            set_trace_value("outcome", "success")
 
         latency_ms = round((time.time() - start_time) * 1000, 2)
 
@@ -288,9 +315,12 @@ Question:
     elif category == "COLLEGE":
         # Step 2 & 3: Retrieval
         retrieved_chunks, retrieved_sources = retrieve_chunks(question)
+        set_trace_value("chunks_retrieved", len(retrieved_chunks))
 
         # If no approved chunks found
         if not retrieved_chunks:
+            set_context_metrics(0, "")
+            set_trace_value("outcome", "abstention")
             latency_ms = round((time.time() - start_time) * 1000, 2)
             answer = "I don't have enough information in the provided documents."
             evaluation = {
@@ -310,7 +340,9 @@ Question:
                 "latency_ms": latency_ms
             }
 
-        context = "\n\n---\n\n".join(retrieved_chunks)
+        with measure_stage("context_construction"):
+            context = "\n\n---\n\n".join(retrieved_chunks)
+        set_context_metrics(len(retrieved_chunks), context)
 
         # Step 4: Initial generation & adaptive verification loop
         max_attempts = 3
@@ -345,6 +377,7 @@ Question:
 
 Answer:"""
             else:
+                record_retry_event("adaptive_regeneration")
                 regenerated = True
                 regeneration_count += 1
                 
@@ -382,6 +415,7 @@ Previous Answer (FLAGGED AS HALLUCINATED/UNSUPPORTED):
 
 Corrected Answer:"""
 
+            set_call_cycle("generation", attempt)
             generated_text = generate_with_retry(prompt)
             if generated_text:
                 answer = generated_text
@@ -390,6 +424,7 @@ Corrected Answer:"""
                     answer = "I don't have enough information in the provided documents."
 
             # Evaluate with evaluator
+            set_call_cycle("evaluation", attempt)
             evaluation = evaluate_answer(context, question, answer)
 
             if attempt == 1:
@@ -421,6 +456,7 @@ Corrected Answer:"""
                 break
 
         latency_ms = round((time.time() - start_time) * 1000, 2)
+        set_trace_value("outcome", "abstention" if outcome == "ABSTAINED" else "success")
 
         # Log query evaluation record into database
         db = SessionLocal()
@@ -461,6 +497,7 @@ Corrected Answer:"""
         }
 
     else:
+        set_trace_value("outcome", "failure")
         latency_ms = round((time.time() - start_time) * 1000, 2)
         return {
             "answer": "Unable to classify the question.",

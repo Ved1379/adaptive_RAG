@@ -40,6 +40,7 @@ from ingestion_service import (
 )
 from rag import ask_question
 from injestion import extract_pages
+from performance import finish_request_trace, start_request_trace
 
 # Initialize database schema on startup
 init_db()
@@ -213,39 +214,42 @@ def chat(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db)
 ):
-    question = request.question.strip()
-    if not question:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Question cannot be empty."
-        )
+    trace, trace_token = start_request_trace()
+    try:
+        question = request.question.strip()
+        if not question:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Question cannot be empty."
+            )
 
-    if request.conversation_id:
-        conversation = (
-            db.query(Conversation)
-            .filter(Conversation.id == request.conversation_id, Conversation.user_id == current_user.id)
-            .first()
-        )
-        if not conversation:
-            raise HTTPException(status_code=404, detail="Conversation not found.")
-    else:
-        conversation = Conversation(user_id=current_user.id, title=question[:255] or "New Conversation")
-        db.add(conversation)
+        if request.conversation_id:
+            conversation = (
+                db.query(Conversation)
+                .filter(Conversation.id == request.conversation_id, Conversation.user_id == current_user.id)
+                .first()
+            )
+            if not conversation:
+                raise HTTPException(status_code=404, detail="Conversation not found.")
+        else:
+            conversation = Conversation(user_id=current_user.id, title=question[:255] or "New Conversation")
+            db.add(conversation)
+            db.flush()
+
+        db.add(Message(conversation_id=conversation.id, role="user", content=question))
+        if conversation.title == "New Conversation":
+            conversation.title = question[:255]
+        conversation.updated_at = datetime.datetime.now(datetime.timezone.utc)
         db.commit()
-        db.refresh(conversation)
 
-    db.add(Message(conversation_id=conversation.id, role="user", content=question))
-    if conversation.title == "New Conversation":
-        conversation.title = question[:255]
-    conversation.updated_at = datetime.datetime.now(datetime.timezone.utc)
-    db.commit()
-
-    result = ask_question(question, user_id=current_user.id, user_email=current_user.email)
-    db.add(Message(conversation_id=conversation.id, role="assistant", content=result.get("answer", "")))
-    conversation.updated_at = datetime.datetime.now(datetime.timezone.utc)
-    db.commit()
-    result["conversation_id"] = conversation.id
-    return result
+        result = ask_question(question, user_id=current_user.id, user_email=current_user.email)
+        db.add(Message(conversation_id=conversation.id, role="assistant", content=result.get("answer", "")))
+        conversation.updated_at = datetime.datetime.now(datetime.timezone.utc)
+        db.commit()
+        result["conversation_id"] = conversation.id
+        return result
+    finally:
+        finish_request_trace(trace, trace_token)
 
 
 def _owned_conversation(db: Session, conversation_id: str, current_user: User) -> Conversation:

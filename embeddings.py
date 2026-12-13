@@ -1,11 +1,13 @@
 
 from sentence_transformers import SentenceTransformer
+from performance import measure_stage
 
 model = SentenceTransformer("all-MiniLM-L6-v2")
 
 
 def generate_embeddings(chunks):
-    embeddings = model.encode(chunks)
+    with measure_stage("embedding_generation"):
+        embeddings = model.encode(chunks)
     return embeddings
 
 
