@@ -63,6 +63,39 @@ app.add_middleware(
 UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
+DEFAULT_CONVERSATION_HISTORY_LIMIT = 10
+MAX_CONVERSATION_HISTORY_LIMIT = 50
+DEFAULT_CONVERSATION_HISTORY_MAX_CHARS = 6000
+MAX_CONVERSATION_HISTORY_MAX_CHARS = 20000
+
+
+def _configured_conversation_history_limit():
+    try:
+        configured_limit = int(os.getenv(
+            "CONVERSATION_HISTORY_LIMIT",
+            str(DEFAULT_CONVERSATION_HISTORY_LIMIT),
+        ))
+    except (TypeError, ValueError):
+        configured_limit = DEFAULT_CONVERSATION_HISTORY_LIMIT
+    return max(0, min(configured_limit, MAX_CONVERSATION_HISTORY_LIMIT))
+
+
+CONVERSATION_HISTORY_LIMIT = _configured_conversation_history_limit()
+
+
+def _configured_conversation_history_max_chars():
+    try:
+        configured_limit = int(os.getenv(
+            "CONVERSATION_HISTORY_MAX_CHARS",
+            str(DEFAULT_CONVERSATION_HISTORY_MAX_CHARS),
+        ))
+    except (TypeError, ValueError):
+        configured_limit = DEFAULT_CONVERSATION_HISTORY_MAX_CHARS
+    return max(0, min(configured_limit, MAX_CONVERSATION_HISTORY_MAX_CHARS))
+
+
+CONVERSATION_HISTORY_MAX_CHARS = _configured_conversation_history_max_chars()
+
 
 # ==========================================
 # Pydantic Request / Response Schemas
@@ -87,6 +120,56 @@ class ChatRequest(BaseModel):
 
 class RejectRequest(BaseModel):
     reason: Optional[str] = "Document does not meet administrative standards or institutional guidelines."
+
+
+def _load_recent_conversation_history(
+    db: Session,
+    conversation_id: str,
+    user_id: str,
+    current_message_id: Optional[str] = None,
+    limit: Optional[int] = None,
+    max_chars: Optional[int] = None,
+):
+    """Load a bounded, chronological history from the owner's conversation only."""
+    history_limit = CONVERSATION_HISTORY_LIMIT if limit is None else limit
+    history_limit = max(0, min(int(history_limit), MAX_CONVERSATION_HISTORY_LIMIT))
+    character_limit = CONVERSATION_HISTORY_MAX_CHARS if max_chars is None else max_chars
+    character_limit = max(0, min(int(character_limit), MAX_CONVERSATION_HISTORY_MAX_CHARS))
+    if history_limit == 0 or character_limit == 0:
+        return []
+
+    query = (
+        db.query(Message)
+        .join(Conversation, Message.conversation_id == Conversation.id)
+        .filter(
+            Message.conversation_id == conversation_id,
+            Conversation.user_id == user_id,
+            Message.role.in_(("user", "assistant")),
+        )
+    )
+    if current_message_id:
+        query = query.filter(Message.id != current_message_id)
+
+    recent_messages = (
+        query.order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(history_limit)
+        .all()
+    )
+    history = []
+    remaining_chars = character_limit
+    # The query is newest-first: spend the text budget on the latest turns,
+    # then reverse the selected records into chronological order below.
+    for message in recent_messages:
+        content = message.content or ""
+        if len(content) > remaining_chars:
+            if remaining_chars <= 0:
+                break
+            content = content[:remaining_chars]
+            history.append({"role": message.role, "content": content})
+            break
+        history.append({"role": message.role, "content": content})
+        remaining_chars -= len(content)
+    return list(reversed(history))
 
 
 # ==========================================
@@ -236,13 +319,28 @@ def chat(
             db.add(conversation)
             db.flush()
 
-        db.add(Message(conversation_id=conversation.id, role="user", content=question))
+        current_message = Message(conversation_id=conversation.id, role="user", content=question)
+        db.add(current_message)
+        db.flush()
+        # Prepared server-side for later pipeline integration. The current turn
+        # is explicitly excluded and is not sent to the pipeline in this stage.
+        conversation_history = _load_recent_conversation_history(
+            db,
+            conversation_id=conversation.id,
+            user_id=current_user.id,
+            current_message_id=current_message.id,
+        )
         if conversation.title == "New Conversation":
             conversation.title = question[:255]
         conversation.updated_at = datetime.datetime.now(datetime.timezone.utc)
         db.commit()
 
-        result = ask_question(question, user_id=current_user.id, user_email=current_user.email)
+        result = ask_question(
+            question,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            conversation_history=conversation_history,
+        )
         db.add(Message(conversation_id=conversation.id, role="assistant", content=result.get("answer", "")))
         conversation.updated_at = datetime.datetime.now(datetime.timezone.utc)
         db.commit()

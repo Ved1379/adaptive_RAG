@@ -10,7 +10,7 @@ from google import genai
 
 from embeddings import model
 from evaluator import evaluate_answer
-from router import classify_question
+from router import classify_question, conservative_classification
 from database import SessionLocal
 from models import Document, QueryEvaluation
 from performance import (
@@ -229,7 +229,12 @@ def generate_with_retry(prompt: str, max_retries: int = 3) -> str:
     return ""
 
 
-def ask_question(question: str, user_id: str = None, user_email: str = None):
+def ask_question(
+    question: str,
+    user_id: str = None,
+    user_email: str = None,
+    conversation_history=None,
+):
     """
     Adaptive RAG pipeline:
     1. Query classification (GENERAL vs COLLEGE)
@@ -241,17 +246,74 @@ def ask_question(question: str, user_id: str = None, user_email: str = None):
     """
     start_time = time.time()
     question = question.strip()
+    original_question = question
 
-    # Step 1: Classify question
+    # Step 1: Classify and resolve the question in one Gemini call.
     try:
-        category = classify_question(question)
-    except Exception as e:
-        print(f"[Router Error] {e}")
-        category = "COLLEGE"  # Default to document RAG if classification service fails
+        classification = classify_question(question, conversation_history)
+    except Exception:
+        # Fail closed to approved-document retrieval; never route uncertainty
+        # to the general-knowledge answer path.
+        classification = conservative_classification(question)
+
+    if not isinstance(classification, dict):
+        classification = conservative_classification(question)
+    category = classification.get("category")
+    standalone_question = classification.get("standalone_question")
+    requires_context = classification.get("requires_context")
+    clarification_required = classification.get("clarification_required")
+    clarification_question = classification.get("clarification_question")
+    if (
+        category not in {"GENERAL", "COLLEGE"}
+        or not isinstance(standalone_question, str)
+        or not standalone_question.strip()
+        or type(requires_context) is not bool
+        or type(clarification_required) is not bool
+        or (clarification_required and (
+            not isinstance(clarification_question, str)
+            or not clarification_question.strip()
+        ))
+    ):
+        classification = conservative_classification(question)
+        category = classification["category"]
+        standalone_question = classification["standalone_question"]
+        requires_context = False
+        clarification_required = False
+        clarification_question = None
+
+    # The classifier may resolve a follow-up only when it explicitly marks
+    # conversation context as necessary. Preserve independent user wording in
+    # Python even if the model returns an unsolicited paraphrase.
+    if not requires_context:
+        standalone_question = original_question
+    elif not conversation_history:
+        # A model cannot resolve a reference from history that is not present.
+        standalone_question = original_question
+        clarification_required = True
+        clarification_question = (
+            clarification_question or "Could you clarify what you are referring to?"
+        )
 
     # Keep diagnostics private: never print the submitted question.
     print(f"[Adaptive RAG] Category: {category}")
     set_trace_value("question_category", category if category in {"GENERAL", "COLLEGE"} else "UNKNOWN")
+
+    if clarification_required:
+        set_trace_value("outcome", "abstention")
+        return {
+            "answer": clarification_question.strip(),
+            "category": category,
+            "evaluation": None,
+            "sources": [],
+            "regenerated": False,
+            "outcome": "CLARIFICATION_REQUIRED",
+            "clarification_required": True,
+            "latency_ms": round((time.time() - start_time) * 1000, 2),
+        }
+
+    # Retrieval, generation and evaluation all use the validated standalone
+    # question; the original user wording remains in the persisted Message.
+    question = standalone_question.strip()
 
     # General Question Handler
     if category == "GENERAL":

@@ -243,3 +243,88 @@ def test_gemini_benchmark_baseline_uses_strict_retrieval(monkeypatch):
     assert "approved context only" in prompts[0]
     assert "pending context" not in prompts[0]
 
+
+def test_rewritten_question_keeps_approved_document_filtering(retrieval, monkeypatch):
+    rewritten_question = "What is scheduled at 2 on Wednesday?"
+    retrieval.vector_rows = [
+        _row("Approved timetable entry", "approved-id"),
+        _row("Pending timetable entry", "pending-id", "pending.pdf"),
+    ]
+    retrieval.total = len(retrieval.vector_rows)
+    encoded_questions = []
+    generation_prompts = []
+    evaluation_questions = []
+    classifier_inputs = []
+
+    class LogSession:
+        def add(self, _record):
+            pass
+
+        def commit(self):
+            pass
+
+        def close(self):
+            pass
+
+    sessions = iter([
+        _Session([
+            _Doc("approved-id", "approved.pdf"),
+            _Doc("pending-id", "pending.pdf", "PENDING"),
+        ]),
+        LogSession(),
+    ])
+    monkeypatch.setattr(rag, "SessionLocal", lambda: next(sessions))
+    monkeypatch.setattr(
+        rag.model,
+        "encode",
+        lambda question: (encoded_questions.append(question) or _Vector([0.0] * 384)),
+    )
+    def fake_classify(question, history):
+        classifier_inputs.append((question, history))
+        return {
+            "category": "COLLEGE",
+            "standalone_question": rewritten_question,
+            "requires_context": True,
+            "clarification_required": False,
+            "clarification_question": None,
+        }
+
+    monkeypatch.setattr(rag, "classify_question", fake_classify)
+    monkeypatch.setattr(
+        rag,
+        "generate_with_retry",
+        lambda prompt: (generation_prompts.append(prompt) or "The approved entry is available."),
+    )
+
+    def fake_evaluate(context, question, _answer):
+        evaluation_questions.append(question)
+        assert "Approved timetable entry" in context
+        assert "Pending timetable entry" not in context
+        return {
+            "faithfulness": "PASS",
+            "relevance": "PASS",
+            "groundedness": "PASS",
+            "completeness": "PASS",
+            "factual_consistency": "PASS",
+        }
+
+    monkeypatch.setattr(rag, "evaluate_answer", fake_evaluate)
+
+    result = rag.ask_question(
+        "At 2",
+        user_id="user-id",
+        user_email="user@test.invalid",
+        conversation_history=[{"role": "user", "content": "What is at 11 am on Wednesday?"}],
+    )
+
+    assert encoded_questions == [rewritten_question]
+    assert classifier_inputs == [(
+        "At 2",
+        [{"role": "user", "content": "What is at 11 am on Wednesday?"}],
+    )]
+    assert retrieval.query_calls[0]["where"] == {"document_id": {"$in": ["approved-id"]}}
+    assert evaluation_questions == [rewritten_question]
+    assert all(rewritten_question in prompt for prompt in generation_prompts)
+    assert "Pending timetable entry" not in generation_prompts[0]
+    assert result["sources"][0]["document"] == "approved.pdf"
+

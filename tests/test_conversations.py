@@ -1,7 +1,9 @@
+import datetime
 import uuid
 from pathlib import Path
 import sys
 import types
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -71,6 +73,18 @@ def test_relative_sqlite_database_url_is_stable_across_working_directories():
     assert Path(make_url(normalized).database) == project_root / "adaptive_rag.db"
 
 
+def test_conversation_history_limits_are_configurable_and_bounded(monkeypatch):
+    monkeypatch.setenv("CONVERSATION_HISTORY_LIMIT", "3")
+    monkeypatch.setenv("CONVERSATION_HISTORY_MAX_CHARS", "2500")
+    assert main._configured_conversation_history_limit() == 3
+    assert main._configured_conversation_history_max_chars() == 2500
+
+    monkeypatch.setenv("CONVERSATION_HISTORY_LIMIT", "500")
+    monkeypatch.setenv("CONVERSATION_HISTORY_MAX_CHARS", "50000")
+    assert main._configured_conversation_history_limit() == main.MAX_CONVERSATION_HISTORY_LIMIT
+    assert main._configured_conversation_history_max_chars() == main.MAX_CONVERSATION_HISTORY_MAX_CHARS
+
+
 def test_conversation_ownership_and_authorization(conversation_users):
     users, tokens = conversation_users
     db = SessionLocal()
@@ -131,8 +145,8 @@ def test_chat_persists_messages_and_preserves_rag_pipeline(conversation_users, m
 
     calls = []
 
-    def fake_ask_question(question, user_id=None, user_email=None):
-        calls.append((question, user_id, user_email))
+    def fake_ask_question(question, user_id=None, user_email=None, conversation_history=None):
+        calls.append((question, user_id, user_email, conversation_history))
         return {
             "answer": "Grounded response",
             "category": "COLLEGE",
@@ -151,12 +165,235 @@ def test_chat_persists_messages_and_preserves_rag_pipeline(conversation_users, m
         assert payload["answer"] == "Grounded response"
         assert payload["evaluation"] == {"faithfulness": "PASS"}
         assert payload["conversation_id"]
-        assert calls == [("Where is the rule?", users[0].id, users[0].email)]
+        assert calls == [("Where is the rule?", users[0].id, users[0].email, [])]
         messages = main.get_conversation_messages(payload["conversation_id"], user, db)
         assert [(m["role"], m["content"]) for m in messages] == [
             ("user", "Where is the rule?"),
             ("assistant", "Grounded response"),
         ]
+    finally:
+        db.close()
+
+
+def test_recent_conversation_history_is_empty_for_new_conversation(conversation_users):
+    users, _tokens = conversation_users
+    db = SessionLocal()
+    try:
+        conversation = main.create_conversation(users[0], db)
+        assert main._load_recent_conversation_history(
+            db,
+            conversation_id=conversation["id"],
+            user_id=users[0].id,
+        ) == []
+    finally:
+        db.close()
+
+
+def test_recent_conversation_history_is_chronological_and_excludes_current_message(conversation_users):
+    users, _tokens = conversation_users
+    db = SessionLocal()
+    try:
+        conversation = main.create_conversation(users[0], db)
+        conversation_id = conversation["id"]
+        start = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+        previous = [
+            Message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content="second turn",
+                created_at=start + datetime.timedelta(minutes=2),
+            ),
+            Message(
+                conversation_id=conversation_id,
+                role="user",
+                content="first turn",
+                created_at=start + datetime.timedelta(minutes=1),
+            ),
+        ]
+        current = Message(
+            conversation_id=conversation_id,
+            role="user",
+            content="current turn",
+            created_at=start + datetime.timedelta(minutes=3),
+        )
+        db.add_all([*previous, current])
+        db.flush()
+
+        history = main._load_recent_conversation_history(
+            db,
+            conversation_id=conversation_id,
+            user_id=users[0].id,
+            current_message_id=current.id,
+        )
+
+        assert history == [
+            {"role": "user", "content": "first turn"},
+            {"role": "assistant", "content": "second turn"},
+        ]
+    finally:
+        db.close()
+
+
+def test_recent_conversation_history_is_limited_to_latest_messages(conversation_users):
+    users, _tokens = conversation_users
+    db = SessionLocal()
+    try:
+        conversation = main.create_conversation(users[0], db)
+        conversation_id = conversation["id"]
+        start = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+        messages = [
+            Message(
+                conversation_id=conversation_id,
+                role="user" if index % 2 == 0 else "assistant",
+                content=f"turn-{index}",
+                created_at=start + datetime.timedelta(minutes=index),
+            )
+            for index in range(12)
+        ]
+        current = Message(
+            conversation_id=conversation_id,
+            role="user",
+            content="current turn",
+            created_at=start + datetime.timedelta(minutes=12),
+        )
+        db.add_all([*messages, current])
+        db.flush()
+
+        history = main._load_recent_conversation_history(
+            db,
+            conversation_id=conversation_id,
+            user_id=users[0].id,
+            current_message_id=current.id,
+        )
+
+        assert [message["content"] for message in history] == [
+            f"turn-{index}" for index in range(2, 12)
+        ]
+        assert len(history) == 10
+    finally:
+        db.close()
+
+
+def test_recent_conversation_history_obeys_total_text_size_limit(conversation_users):
+    users, _tokens = conversation_users
+    db = SessionLocal()
+    try:
+        conversation = main.create_conversation(users[0], db)
+        start = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+        older = Message(
+            conversation_id=conversation["id"],
+            role="user",
+            content="older-message",
+            created_at=start,
+        )
+        newer = Message(
+            conversation_id=conversation["id"],
+            role="assistant",
+            content="newest-message",
+            created_at=start + datetime.timedelta(minutes=1),
+        )
+        current = Message(
+            conversation_id=conversation["id"],
+            role="user",
+            content="current turn",
+            created_at=start + datetime.timedelta(minutes=2),
+        )
+        db.add_all([older, newer, current])
+        db.flush()
+
+        history = main._load_recent_conversation_history(
+            db,
+            conversation_id=conversation["id"],
+            user_id=users[0].id,
+            current_message_id=current.id,
+            max_chars=20,
+        )
+
+        assert sum(len(message["content"]) for message in history) <= 20
+        assert history[-1] == {"role": "assistant", "content": "newest-message"}
+        assert history[0]["content"].startswith("older-")
+    finally:
+        db.close()
+
+
+def test_recent_conversation_history_isolated_by_owner_and_conversation(conversation_users):
+    users, _tokens = conversation_users
+    db = SessionLocal()
+    try:
+        owner_conversation = main.create_conversation(users[0], db)
+        other_conversation = main.create_conversation(users[0], db)
+        other_user_conversation = main.create_conversation(users[1], db)
+        db.add_all([
+            Message(conversation_id=owner_conversation["id"], role="user", content="owner thread"),
+            Message(conversation_id=other_conversation["id"], role="user", content="other thread"),
+            Message(conversation_id=other_user_conversation["id"], role="user", content="other owner"),
+        ])
+        db.commit()
+
+        history = main._load_recent_conversation_history(
+            db,
+            conversation_id=owner_conversation["id"],
+            user_id=users[0].id,
+        )
+        wrong_owner_history = main._load_recent_conversation_history(
+            db,
+            conversation_id=other_user_conversation["id"],
+            user_id=users[0].id,
+        )
+
+        assert history == [{"role": "user", "content": "owner thread"}]
+        assert wrong_owner_history == []
+    finally:
+        db.close()
+
+
+def test_chat_prepares_owned_prior_history_before_calling_rag(conversation_users, monkeypatch):
+    users, _tokens = conversation_users
+    db = SessionLocal()
+    try:
+        conversation = main.create_conversation(users[0], db)
+        db.add_all([
+            Message(conversation_id=conversation["id"], role="user", content="Earlier question"),
+            Message(conversation_id=conversation["id"], role="assistant", content="Earlier answer"),
+        ])
+        db.commit()
+
+        observed_history = []
+        history_passed_to_pipeline = []
+        original_loader = main._load_recent_conversation_history
+
+        def capture_history(*args, **kwargs):
+            history = original_loader(*args, **kwargs)
+            observed_history.append(history)
+            return history
+
+        monkeypatch.setattr(main, "_load_recent_conversation_history", capture_history)
+
+        def fake_ask_question(question, user_id=None, user_email=None, conversation_history=None):
+            history_passed_to_pipeline.append(conversation_history)
+            return {
+                "answer": "Current answer",
+                "category": "COLLEGE",
+                "evaluation": {},
+                "sources": [],
+                "regenerated": False,
+                "outcome": "PASSED",
+                "latency_ms": 1.0,
+            }
+
+        monkeypatch.setattr(main, "ask_question", fake_ask_question)
+
+        main.chat(
+            main.ChatRequest(question="Current question", conversation_id=conversation["id"]),
+            users[0],
+            db,
+        )
+
+        assert observed_history == [[
+            {"role": "user", "content": "Earlier question"},
+            {"role": "assistant", "content": "Earlier answer"},
+        ]]
+        assert history_passed_to_pipeline == observed_history
     finally:
         db.close()
 
@@ -179,8 +416,16 @@ def test_rag_pipeline_control_flow_still_returns_grounded_answer(monkeypatch):
             pass
 
     log_session = LogSession()
-    monkeypatch.setattr(rag, "classify_question", lambda question: "COLLEGE")
+    monkeypatch.setattr(rag, "classify_question", lambda question, history=None: {
+        "category": "COLLEGE",
+        "standalone_question": "An unsolicited paraphrase of the question",
+        "requires_context": False,
+        "clarification_required": False,
+        "clarification_question": None,
+    })
+    retrieval_questions = []
     monkeypatch.setattr(rag, "retrieve_chunks", lambda question: (
+        retrieval_questions.append(question) or
         ["The attendance requirement is stated in the approved handbook."],
         [{"document": "handbook.pdf", "page": 2, "chunk_index": 0, "text": "Attendance requirement"}],
     ))
@@ -196,6 +441,87 @@ def test_rag_pipeline_control_flow_still_returns_grounded_answer(monkeypatch):
     assert result["outcome"] == "PASSED"
     assert result["sources"][0]["document"] == "handbook.pdf"
     assert log_session.committed
+    assert retrieval_questions == ["What does the handbook say?"]
+
+
+def test_general_followup_generates_from_resolved_standalone_question(monkeypatch):
+    import rag
+
+    class LogSession:
+        def add(self, _record):
+            pass
+
+        def commit(self):
+            pass
+
+        def close(self):
+            pass
+
+    history = [
+        {"role": "user", "content": "Why does Python use dynamic typing?"},
+        {"role": "assistant", "content": "Python variables can refer to values of different types."},
+    ]
+    classifier_calls = []
+    prompts = []
+
+    def fake_classify(question, conversation_history):
+        classifier_calls.append((question, conversation_history))
+        return {
+            "category": "GENERAL",
+            "standalone_question": "Why can Python variables refer to values of different types?",
+            "requires_context": True,
+            "clarification_required": False,
+            "clarification_question": None,
+        }
+
+    monkeypatch.setattr(rag, "classify_question", fake_classify)
+    monkeypatch.setattr(
+        rag.gemini_client.models,
+        "generate_content",
+        lambda **kwargs: (prompts.append(kwargs["contents"]) or SimpleNamespace(text="Because Python is dynamically typed.")),
+    )
+    monkeypatch.setattr(rag, "SessionLocal", LogSession)
+
+    result = rag.ask_question("Why?", conversation_history=history)
+
+    assert classifier_calls == [("Why?", history)]
+    assert len(prompts) == 1
+    assert "Why can Python variables refer to values of different types?" in prompts[0]
+    assert result["category"] == "GENERAL"
+
+
+def test_ambiguous_followup_returns_clarification_without_retrieval_or_generation(monkeypatch):
+    import rag
+
+    monkeypatch.setattr(rag, "classify_question", lambda *_args: {
+        "category": "COLLEGE",
+        "standalone_question": "At what time is the event?",
+        "requires_context": True,
+        "clarification_required": True,
+        "clarification_question": "Do you mean 2 am or 2 pm on Wednesday?",
+    })
+    monkeypatch.setattr(
+        rag,
+        "retrieve_chunks",
+        lambda *_args: pytest.fail("clarification must happen before retrieval"),
+    )
+    monkeypatch.setattr(
+        rag.gemini_client.models,
+        "generate_content",
+        lambda **_kwargs: pytest.fail("clarification must not generate an answer"),
+    )
+    monkeypatch.setattr(
+        rag,
+        "evaluate_answer",
+        lambda *_args: pytest.fail("clarification is not evaluated as a document answer"),
+    )
+
+    result = rag.ask_question("At 2", conversation_history=[])
+
+    assert result["answer"] == "Do you mean 2 am or 2 pm on Wednesday?"
+    assert result["category"] == "COLLEGE"
+    assert result["clarification_required"] is True
+    assert result["outcome"] == "CLARIFICATION_REQUIRED"
 
 
 def test_conversation_restores_after_same_user_logs_in_again(conversation_users, monkeypatch):
@@ -209,7 +535,7 @@ def test_conversation_restores_after_same_user_logs_in_again(conversation_users,
     db.commit()
     db.close()
 
-    monkeypatch.setattr(main, "ask_question", lambda question, user_id=None, user_email=None: {
+    monkeypatch.setattr(main, "ask_question", lambda question, user_id=None, user_email=None, conversation_history=None: {
         "answer": "persisted assistant answer",
         "category": "COLLEGE",
         "evaluation": {"faithfulness": "PASS"},
