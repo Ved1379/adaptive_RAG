@@ -145,7 +145,7 @@ export default function Chat({
       const aiTimestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
       if (response.success && response.data) {
-        const { answer, evaluation, sources, regenerated, category, insufficient } = response.data;
+        const { answer, evaluation, sources, regenerated, category, insufficient, outcome } = response.data;
 
         const newAiMessage = {
           id: `ai-${Date.now()}`,
@@ -156,6 +156,7 @@ export default function Chat({
           sources: sources || [],
           regenerated: Boolean(regenerated),
           insufficient: Boolean(insufficient),
+          outcome,
           timestamp: aiTimestamp,
         };
 

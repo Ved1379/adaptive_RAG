@@ -959,7 +959,7 @@ def get_analytics(
 
     for q in college_evals:
         # Check initial evaluation
-        if q.initial_evaluation:
+        if q.initial_evaluation and "I don't have enough information" not in (q.initial_answer or ""):
             try:
                 init_ev = json.loads(q.initial_evaluation)
                 if (
@@ -974,7 +974,7 @@ def get_analytics(
                 pass
 
         # Check final evaluation
-        if q.final_evaluation:
+        if q.outcome != "ABSTAINED" and q.final_evaluation:
             try:
                 fin_ev = json.loads(q.final_evaluation)
                 if fin_ev.get("faithfulness") == "PASS":

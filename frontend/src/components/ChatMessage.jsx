@@ -97,6 +97,7 @@ export default function ChatMessage({ message }) {
   const isUser = message.role === 'user';
   const isInsufficient =
     message.insufficient ||
+    message.outcome === 'ABSTAINED' ||
     (message.content &&
       message.content.includes("I don't have enough information in the provided documents."));
 

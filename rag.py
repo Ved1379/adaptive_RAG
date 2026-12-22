@@ -385,13 +385,7 @@ Question:
             set_trace_value("outcome", "abstention")
             latency_ms = round((time.time() - start_time) * 1000, 2)
             answer = "I don't have enough information in the provided documents."
-            evaluation = {
-                "faithfulness": "PASS",
-                "relevance": "PASS",
-                "groundedness": "PASS",
-                "completeness": "PASS",
-                "factual_consistency": "PASS"
-            }
+            evaluation = None
             return {
                 "answer": answer,
                 "category": "COLLEGE",
@@ -498,6 +492,7 @@ Corrected Answer:"""
             if passed:
                 if "I don't have enough information" in answer:
                     outcome = "ABSTAINED"
+                    evaluation = None
                 elif attempt > 1:
                     outcome = "CORRECTED"
                 else:
@@ -507,13 +502,7 @@ Corrected Answer:"""
             if attempt == max_attempts:
                 # Bounded attempts exhausted; abstain safely to reduce hallucination risk
                 answer = "I don't have enough information in the provided documents."
-                evaluation = {
-                    "faithfulness": "PASS",
-                    "relevance": "PASS",
-                    "groundedness": "PASS",
-                    "completeness": "PASS",
-                    "factual_consistency": "PASS"
-                }
+                evaluation = None
                 outcome = "ABSTAINED"
                 break
 
@@ -529,7 +518,11 @@ Corrected Answer:"""
                 question=question,
                 category="COLLEGE",
                 initial_answer=initial_answer,
-                initial_evaluation=json.dumps(initial_evaluation) if initial_evaluation else None,
+                initial_evaluation=(
+                    json.dumps(initial_evaluation)
+                    if initial_evaluation and "I don't have enough information" not in (initial_answer or "")
+                    else None
+                ),
                 final_answer=answer,
                 final_evaluation=json.dumps(evaluation) if evaluation else None,
                 regenerated=regenerated,
@@ -550,7 +543,9 @@ Corrected Answer:"""
             "answer": answer,
             "category": "COLLEGE",
             "evaluation": evaluation,
-            "initial_evaluation": initial_evaluation,
+            "initial_evaluation": (
+                None if "I don't have enough information" in (initial_answer or "") else initial_evaluation
+            ),
             "sources": retrieved_sources,
             "regenerated": regenerated,
             "regeneration_count": regeneration_count,
