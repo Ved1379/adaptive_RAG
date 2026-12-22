@@ -10,6 +10,18 @@ client = genai.Client(
     api_key=os.getenv("GEMINI_API_KEY")
 )
 
+METRICS = {"faithfulness", "relevance", "groundedness", "completeness", "factual_consistency"}
+
+
+def validate_evaluation(pairs):
+    """Reject duplicate, missing, extra or invalid metric values."""
+    evaluation = dict(pairs)
+    if (len(evaluation) != len(pairs) or set(evaluation) != METRICS
+            or any(value not in ("PASS", "FAIL") for value in evaluation.values())):
+        raise ValueError("Invalid evaluator metrics")
+    return evaluation
+
+
 
 def evaluate_answer(context, question, answer):
 
@@ -91,7 +103,9 @@ Each value must be either PASS or FAIL.
             result = result.replace("```", "")
             result = result.strip()
 
-            evaluation = json.loads(result)
+            evaluation = json.loads(result, object_pairs_hook=validate_evaluation)
+            if not isinstance(evaluation, dict):
+                raise ValueError("Invalid evaluator response")
 
             return evaluation
 
